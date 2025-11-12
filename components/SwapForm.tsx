@@ -6,7 +6,7 @@ import {
   useSimulateContract,
   useWriteContract,
   useWaitForTransactionReceipt,
-  useReadContract, // 新增：用于查询报价和授权
+  useReadContract,
 } from 'wagmi';
 import { parseUnits, formatUnits } from 'viem';
 import { useTokenBalance } from '@/hooks/useTokenBalance';
@@ -14,7 +14,6 @@ import { useTokenBalance } from '@/hooks/useTokenBalance';
 // --- 配置信息 ---
 const DEX_AGGREGATOR_ADDRESS = process.env.NEXT_PUBLIC_AGGREGATOR_CONTRACT_ADDRESS as `0x${string}`;
 const DAI_DECIMALS = 18; // 假设所有 ERC-20 都是 18 位小数
-const SLIPPAGE_TOLERANCE = 0.005;
 const ETH_GAS_RESERVE = 0.01;
 
 // 示例代币地址
@@ -25,18 +24,8 @@ const TOKEN_ADDRESSES: Record<string, { address: `0x${string}`, decimals: number
   // ... 其他代币
 };
 
-// 聚合器合约 ABI (新增 quote 函数)
+// 聚合器合约 ABI (移除 quote 函数，保留 swap 函数)
 const DEX_AGGREGATOR_ABI = [
-  {
-    inputs: [
-      { name: 'amountIn', type: 'uint256' },
-      { name: 'path', type: 'address[]' },
-    ],
-    name: 'quote', // 假设用于查询价格的 view 函数
-    outputs: [{ name: 'amountOut', type: 'uint256' }],
-    stateMutability: 'view',
-    type: 'function',
-  },
   {
     inputs: [
       { name: 'amountIn', type: 'uint256' },
@@ -75,41 +64,73 @@ const MAX_UINT256 = BigInt('0xffffffffffffffffffffffffffffffffffffffffffffffffff
 
 export default function SwapForm() {
   const { address, isConnected } = useAccount();
-  const [tokenInSymbol, setTokenInSymbol] = useState('DAI'); // 更改默认值以匹配你的 DAI 错误
+  const [tokenInSymbol, setTokenInSymbol] = useState('DAI');
   const [tokenOutSymbol, setTokenOutSymbol] = useState('WETH');
   const [amountIn, setAmountIn] = useState('');
+  const [amountOutQuote, setAmountOutQuote] = useState('');
+  const [isQuoteLoading, setIsQuoteLoading] = useState(false);
+  const [slippageBps, setSlippageBps] = useState(50); // 50 bps = 0.5% default slippage
 
   const tokenIn = TOKEN_ADDRESSES[tokenInSymbol];
   const tokenOut = TOKEN_ADDRESSES[tokenOutSymbol];
   const floatAmountIn = parseFloat(amountIn || '0');
 
-  // --- 1. 获取链上报价 (Read Operation) ---
+  // --- 1. 获取后端报价 (Backend API Call) ---
   const amountInBigInt = floatAmountIn > 0
     ? parseUnits(amountIn, tokenIn.decimals)
     : BigInt(0);
 
-  const { data: quoteData, isLoading: isQuoteLoading } = useReadContract({
-    address: DEX_AGGREGATOR_ADDRESS,
-    abi: DEX_AGGREGATOR_ABI,
-    functionName: 'quote',
-    args: [amountInBigInt, [tokenIn.address, tokenOut.address]],
-    query: {
-      enabled: Boolean(floatAmountIn > 0 && isConnected && tokenInSymbol !== tokenOutSymbol && tokenInSymbol !== 'ETH'),
-      // 报价查询应该频繁更新
-      staleTime: 5_000,
+  // 获取报价的函数
+  const fetchQuote = async () => {
+    if (floatAmountIn > 0 && isConnected && tokenInSymbol !== tokenOutSymbol) {
+      setIsQuoteLoading(true);
+      try {
+        const response = await fetch('http://localhost:8000/api/v1/quote', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount_in_wei: amountInBigInt.toString(),
+            token_in: tokenIn.address,
+            token_out: tokenOut.address,
+            slippage_bps: slippageBps,
+          }),
+        });
+
+        if (response.ok) {
+          const data = await response.json();
+          const amountOutBigInt = BigInt(data.expected_amount_out_wei || '0');
+          setAmountOutQuote(amountOutBigInt > 0 ? formatUnits(amountOutBigInt, tokenOut.decimals) : '');
+        } else {
+          setAmountOutQuote('');
+        }
+      } catch (error) {
+        console.error('Failed to fetch quote:', error);
+        setAmountOutQuote('');
+      } finally {
+        setIsQuoteLoading(false);
+      }
+    } else {
+      setAmountOutQuote('');
     }
-  });
+  };
 
-  const amountOutQuoteBigInt = quoteData || BigInt(0);
-  const amountOutQuote = amountOutQuoteBigInt > 0 ? formatUnits(amountOutQuoteBigInt, tokenOut.decimals) : '';
+  // 当输入金额或代币变化时获取报价
+  useEffect(() => {
+    const timeoutId = setTimeout(() => {
+      fetchQuote();
+    }, 300); // 防抖延迟
 
-  // 计算最小接收量 (amountOutMin)
+    return () => clearTimeout(timeoutId);
+  }, [amountIn, tokenInSymbol, tokenOutSymbol, isConnected, slippageBps]);
+
+  // 计算最小接收量 (amountOutMin) - 应用滑点
   const floatAmountOutQuote = parseFloat(amountOutQuote || '0');
+  const slippageMultiplier = (10000 - slippageBps) / 10000; // 转换为乘数 (例如 0.995 对于 0.5% 滑点)
+  const minAmountOut = floatAmountOutQuote * slippageMultiplier;
   const amountOutMinBigInt = floatAmountOutQuote
-    ? parseUnits(
-      (floatAmountOutQuote * (1 - SLIPPAGE_TOLERANCE)).toFixed(tokenOut.decimals), // 保证小数位数正确
-      tokenOut.decimals
-    )
+    ? parseUnits(minAmountOut.toFixed(tokenOut.decimals), tokenOut.decimals)
     : BigInt(0);
 
   // --- 2. 授权检查 (Read Operation) ---
@@ -258,7 +279,7 @@ export default function SwapForm() {
       <h2 className="text-3xl font-extrabold mb-8 text-center bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600">
         DEX Aggregator
       </h2>
-
+      
       {/* 1. 输入代币 (FROM) */}
       <div className="mb-6 bg-gray-50 p-4 rounded-xl border border-gray-100">
         <label className="flex justify-between items-center text-sm font-semibold text-gray-700 mb-2">
@@ -313,7 +334,7 @@ export default function SwapForm() {
       </div>
 
       {/* 2. 输出代币 (TO) - 使用真实的链上报价 */}
-      <div className="mb-8 bg-gray-50 p-4 rounded-xl border border-gray-100">
+      <div className="mb-6 bg-gray-50 p-4 rounded-xl border border-gray-100">
         <label className="block text-sm font-semibold text-gray-700 mb-2">To (Quote)</label>
         <div className="flex gap-3">
           {/* 代币选择框 */}
@@ -340,12 +361,82 @@ export default function SwapForm() {
               }
               readOnly
               placeholder="0.0"
-              className={`w-full border border-gray-300 rounded-xl px-4 py-3 shadow-inner text-lg font-mono 
+              className={`w-full border border-gray-300 rounded-xl px-4 py-3 shadow-inner text-lg font-mono
                             ${(isQuoteLoading && floatAmountIn > 0) ? 'bg-gray-100 text-gray-400 animate-pulse' : 'bg-gray-100 text-gray-800'}`
               }
             />
           </div>
         </div>
+      </div>
+
+      {/* 3. 滑点设置 (Slippage Settings) */}
+      <div className="mb-8 bg-gray-50 p-4 rounded-xl border border-gray-100">
+        <div className="flex justify-between items-center mb-3">
+          <label className="text-sm font-semibold text-gray-700">Slippage Tolerance</label>
+          <span className="text-xs text-gray-500">
+            Current: {(slippageBps / 100).toFixed(2)}%
+          </span>
+        </div>
+
+        {/* 预设滑点选项 */}
+        <div className="flex gap-2 mb-3">
+          {[
+            { label: '0.1%', value: 10 },
+            { label: '0.5%', value: 50 },
+            { label: '1.0%', value: 100 },
+            { label: '3.0%', value: 300 }
+          ].map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              onClick={() => setSlippageBps(option.value)}
+              className={`flex-1 py-2 px-3 text-xs font-medium rounded-lg transition-all ${
+                slippageBps === option.value
+                  ? 'bg-indigo-500 text-white shadow-md'
+                  : 'bg-white text-gray-700 border border-gray-300 hover:bg-gray-50'
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+
+        {/* 自定义滑点输入 */}
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            value={(slippageBps / 100).toFixed(2)}
+            onChange={(e) => {
+              const value = parseFloat(e.target.value);
+              if (!isNaN(value) && value >= 0 && value <= 100) {
+                setSlippageBps(Math.round(value * 100));
+              }
+            }}
+            min="0"
+            max="100"
+            step="0.01"
+            className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm bg-white shadow-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            placeholder="0.50"
+          />
+          <span className="text-sm text-gray-600 font-medium">%</span>
+        </div>
+
+        {/* 滑点说明 */}
+        <p className="text-xs text-gray-500 mt-2">
+          Your transaction will revert if the price changes unfavorably by more than this percentage.
+        </p>
+
+        {/* 最小接收量显示 */}
+        {floatAmountOutQuote > 0 && (
+          <div className="mt-3 pt-3 border-t border-gray-200">
+            <div className="flex justify-between text-xs">
+              <span className="text-gray-600">Minimum received:</span>
+              <span className="font-medium text-gray-800">
+                {minAmountOut.toFixed(6)} {tokenOutSymbol}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 3. 授权/交换按钮逻辑 (核心改进部分) */}
@@ -426,10 +517,6 @@ export default function SwapForm() {
       )}
 
       {/* 5. 辅助信息 */}
-      {/* 滑点信息 */}
-      <p className="text-xs text-gray-400 text-center mt-4">
-        Minimum received: {floatAmountOutQuote > 0 ? (floatAmountOutQuote * (1 - SLIPPAGE_TOLERANCE)).toFixed(4) : '0.0'} {tokenOutSymbol} ({(SLIPPAGE_TOLERANCE * 100).toFixed(1)}% slippage)
-      </p>
 
       {/* 授权成功提示 */}
       {isApproveSuccess && !isApproving && (
